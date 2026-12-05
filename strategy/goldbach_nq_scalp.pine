@@ -13,7 +13,7 @@ strategy("Goldbach NQ Scalp 12-22", shorttitle="GB NQ", overlay=true, initial_ca
 
 // ── Inputs ──
 grpSet   = "Setup"
-P        = input.float(27.0, "PO3", options=[9.0, 27.0, 81.0, 243.0], group=grpSet)
+P        = input.float(27.0, "PO3", options=[9.0, 27.0, 81.0, 243.0, 729.0], group=grpSet)
 lvlKinds = input.string("All (RL/RH, FCL/FCH, EQ)", "Levels", options=["All (RL/RH, FCL/FCH, EQ)", "Only RL/RH zones"], group=grpSet)
 sym2In   = input.symbol("", "SMT symbol (empty = ES / US500 auto)", group=grpSet)
 cycleMin = input.int(30, "SMT cycle (minutes)", options=[10, 30, 90], group=grpSet)
