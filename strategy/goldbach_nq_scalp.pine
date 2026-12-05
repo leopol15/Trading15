@@ -1,0 +1,170 @@
+//@version=6
+strategy("Goldbach NQ Scalp 12-22", shorttitle="GB NQ", overlay=true, initial_capital=10000, default_qty_type=strategy.fixed, default_qty_value=1, slippage=1, max_labels_count=500)
+
+// NQ only version of "Goldbach SMT Bands Scalp", with the settings that tested best (backtest/README.md, test 3):
+//   Chart       NQ1! / MNQ1! (or NAS100 / US100 / USTEC CFDs) on 15m (5m also worked)
+//   Window      entries and exits Mon-Fri 12:00-22:00 Bulgarian time, everything closed at 22:00 the same day
+//   Level       the 30m period's high (short) / low (long) reaches a Goldbach PO3 27 level zone:
+//               RL / RH +- 3, FCL / FCH +- 1, EQ +- 1
+//   SMT         against ES in the same 30m period (confirmed at the period's last bar)
+//   Bands       EMA 9/21 from the 60m chart: red for shorts, green for longs
+//   Candle      closes back below (short) / above (long) the level, in the trade's direction
+//   Exit        stop beyond the swept high / low + 0.5, target 2R, or 22:00
+
+// ── Inputs ──
+grpSet   = "Setup"
+P        = input.float(27.0, "PO3", options=[9.0, 27.0, 81.0, 243.0], group=grpSet)
+lvlKinds = input.string("All (RL/RH, FCL/FCH, EQ)", "Levels", options=["All (RL/RH, FCL/FCH, EQ)", "Only RL/RH zones"], group=grpSet)
+sym2In   = input.symbol("", "SMT symbol (empty = ES / US500 auto)", group=grpSet)
+cycleMin = input.int(30, "SMT cycle (minutes)", options=[10, 30, 90], group=grpSet)
+confOnly = input.bool(true, "Only confirmed SMT (last bar of the period)", group=grpSet)
+
+grpEma   = "EMA bands"
+emaFast  = input.int(9, "Fast EMA", minval=1, group=grpEma)
+emaSlow  = input.int(21, "Slow EMA", minval=2, group=grpEma)
+emaTf    = input.timeframe("60", "Bands timeframe (empty = chart)", group=grpEma)
+showBand = input.bool(true, "Show bands", group=grpEma)
+
+grpTrade = "Trade"
+rr       = input.float(2.0, "Target (R)", minval=0.5, step=0.5, group=grpTrade)
+bgFrom   = input.int(12, "From (hour, Bulgarian time)", minval=0, maxval=23, group=grpTrade)
+bgTo     = input.int(22, "To (hour, everything closed by then)", minval=1, maxval=24, group=grpTrade)
+maxHold  = input.int(0, "Time exit (bars, 0 = off)", minval=0, group=grpTrade)
+minStopT = input.int(4, "Minimum stop (ticks)", minval=0, group=grpTrade)
+allowL   = input.bool(true, "Longs", group=grpTrade)
+allowS   = input.bool(true, "Shorts", group=grpTrade)
+
+string NY = "America/New_York"
+string BG = "Europe/Sofia"
+
+// ── Symbols ──
+string tkr  = syminfo.ticker
+string root = syminfo.root
+bool isFut  = syminfo.type == "futures"
+string suf  = isFut ? str.replace(tkr, root, "", 0) : ""
+string pfx  = syminfo.prefix + ":"
+bool nqFut  = isFut and (root == "NQ" or root == "MNQ")
+bool isNq   = nqFut or str.contains(tkr, "NAS100") or str.contains(tkr, "US100") or str.contains(tkr, "USTEC") or str.contains(tkr, "NDX")
+
+string autoSym = nqFut ? "CME_MINI:ES" + suf :
+     str.contains(tkr, "NAS100") ? pfx + str.replace(tkr, "NAS100", syminfo.prefix == "VANTAGE" ? "SP500" : "SPX500", 0) :
+     str.contains(tkr, "US100") ? pfx + str.replace(tkr, "US100", "US500", 0) :
+     str.contains(tkr, "USTEC") ? pfx + str.replace(tkr, "USTEC", "US500", 0) :
+     str.contains(tkr, "NDX") ? "SP:SPX" : ""
+string sym2 = sym2In != "" ? sym2In : autoSym
+bool hasSym2 = sym2 != ""
+
+// ── SMT cycle (New York time; the 90m cycle starts at 01:00 + n * 90m) ──
+cycKey(int t) =>
+    int m = hour(t, NY) * 60 + minute(t, NY)
+    int anchor = cycleMin == 90 ? 60 : 0
+    (year(t, NY) * 10000 + month(t, NY) * 100 + dayofmonth(t, NY)) * 100.0 + math.floor(((m - anchor) % 1440 + 1440) % 1440 / cycleMin)
+
+// Current period's running high / low and the previous period's high / low
+cycTrack() =>
+    float key = cycKey(time)
+    var float k = na
+    var float rh = na
+    var float rl = na
+    var float ph = na
+    var float pl = na
+    if na(k) or key != k
+        ph := rh
+        pl := rl
+        k := key
+        rh := high
+        rl := low
+    else
+        rh := math.max(rh, high)
+        rl := math.min(rl, low)
+    [k, rh, rl, ph, pl]
+
+[aK, aRH, aRL, aPH, aPL] = cycTrack()
+[bK, bRH, bRL, bPH, bPL] = request.security(hasSym2 ? sym2 : syminfo.tickerid, timeframe.period, cycTrack(), ignore_invalid_symbol=true)
+
+bool bOk     = hasSym2 and not na(bK) and bK == aK and not na(aPH) and not na(bPH)
+bool smtBear = bOk and ((aRH > aPH) != (bRH > bPH))
+bool smtBull = bOk and ((aRL < aPL) != (bRL < bPL))
+bool lastOfPeriod = cycKey(time_close) != aK
+
+// ── Goldbach level at the swept extreme ──
+levelHit(float x) =>
+    float base = math.floor(x / P) * P
+    float best = na
+    float bestD = 1e12
+    array<float> offs = lvlKinds == "Only RL/RH zones" ? array.from(0.0, P) : array.from(0.0, P, P / 3, P * 2 / 3, P / 2)
+    array<float> tols = lvlKinds == "Only RL/RH zones" ? array.from(P / 9, P / 9) : array.from(P / 9, P / 9, P / 27, P / 27, P / 27)
+    for i = 0 to offs.size() - 1
+        float L = base + offs.get(i)
+        float d = math.abs(x - L)
+        if d <= tols.get(i) and d < bestD
+            best := L
+            bestD := d
+    best
+
+float lvlS = levelHit(aRH)
+float lvlL = levelHit(aRL)
+
+// ── EMA bands (higher timeframe values only from closed candles) ──
+float eF = emaTf == "" ? ta.ema(close, emaFast) : request.security(syminfo.tickerid, emaTf, ta.ema(close, emaFast)[1], lookahead=barmerge.lookahead_on)
+float eS = emaTf == "" ? ta.ema(close, emaSlow) : request.security(syminfo.tickerid, emaTf, ta.ema(close, emaSlow)[1], lookahead=barmerge.lookahead_on)
+bool bandsGreen = eF > eS
+bool bandsRed   = eF < eS
+pF = plot(showBand ? eF : na, "Fast EMA", color=bandsGreen ? color.green : color.red)
+pS = plot(showBand ? eS : na, "Slow EMA", color=bandsGreen ? color.green : color.red)
+fill(pF, pS, color=bandsGreen ? color.new(color.green, 80) : color.new(color.red, 80))
+
+// ── Window 12:00-22:00 Bulgarian time (time of the bar close = entry time) ──
+int bgMin = hour(time_close, BG) * 60 + minute(time_close, BG)
+int bgDow = dayofweek(time_close, BG)
+bool bgWeekday = bgDow != dayofweek.saturday and bgDow != dayofweek.sunday
+bool inWin   = bgWeekday and bgMin >= bgFrom * 60 and bgMin < bgTo * 60
+bool flatNow = not inWin
+
+bgcolor(inWin ? na : color.new(color.gray, 92), title="Outside the window")
+
+// ── Signals ──
+var float usedS = na
+var float usedL = na
+bool gate = isNq and inWin and strategy.position_size == 0 and barstate.isconfirmed and (not confOnly or lastOfPeriod)
+bool shortSig = allowS and gate and smtBear and bandsRed and not na(lvlS) and close < lvlS and close < open and (na(usedS) or usedS != aK)
+bool longSig  = allowL and gate and smtBull and bandsGreen and not na(lvlL) and close > lvlL and close > open and (na(usedL) or usedL != aK)
+
+float minStop = minStopT * syminfo.mintick
+var int entryBar = na
+
+if shortSig
+    float sl = aRH + P / 54
+    float risk = sl - close
+    if risk > minStop
+        usedS := aK
+        strategy.entry("S", strategy.short, comment="GB short @" + str.tostring(lvlS))
+        strategy.exit("S x", "S", stop=sl, limit=close - rr * risk)
+        entryBar := bar_index
+        alert("GB NQ SHORT " + syminfo.ticker + " level " + str.tostring(lvlS) + " SL " + str.tostring(sl) + " TP " + str.tostring(close - rr * risk), alert.freq_once_per_bar_close)
+if longSig
+    float sl = aRL - P / 54
+    float risk = close - sl
+    if risk > minStop
+        usedL := aK
+        strategy.entry("L", strategy.long, comment="GB long @" + str.tostring(lvlL))
+        strategy.exit("L x", "L", stop=sl, limit=close + rr * risk)
+        entryBar := bar_index
+        alert("GB NQ LONG " + syminfo.ticker + " level " + str.tostring(lvlL) + " SL " + str.tostring(sl) + " TP " + str.tostring(close + rr * risk), alert.freq_once_per_bar_close)
+
+bool timeUp = maxHold > 0 and not na(entryBar) and bar_index - entryBar >= maxHold
+if strategy.position_size != 0 and (flatNow or timeUp)
+    strategy.close_all(comment=flatNow ? "22:00 close" : "time exit")
+
+plotshape(shortSig, "Short signal", shape.triangledown, location.abovebar, color.red, size=size.tiny)
+plotshape(longSig, "Long signal", shape.triangleup, location.belowbar, color.green, size=size.tiny)
+plotshape(smtBear and not shortSig, "Bearish SMT", shape.xcross, location.abovebar, color.new(color.red, 60), size=size.tiny)
+plotshape(smtBull and not longSig, "Bullish SMT", shape.xcross, location.belowbar, color.new(color.green, 60), size=size.tiny)
+
+// Warning on a symbol this version is not made for
+var table warn = table.new(position.bottom_right, 1, 1)
+if barstate.islast
+    if not isNq
+        table.cell(warn, 0, 0, "GB NQ: only for NQ / MNQ / NAS100 (PO3 27 is in NQ points)", text_color=color.white, bgcolor=color.new(color.red, 20), text_size=size.small)
+    else if not hasSym2
+        table.cell(warn, 0, 0, "GB NQ: set the SMT symbol (ES / US500)", text_color=color.white, bgcolor=color.new(color.orange, 20), text_size=size.small)
