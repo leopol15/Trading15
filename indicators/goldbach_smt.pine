@@ -1,0 +1,738 @@
+//@version=6
+indicator("Goldbach SMT", shorttitle="GB SMT v8", overlay=true, max_lines_count=500, max_labels_count=500)
+
+// SMT divergence between the chart symbol and up to two correlated symbols.
+// In every cycle the current period is compared with the previous one, separately for each symbol:
+//   Highs: some symbols take the previous period high and others do not -> bearish SMT
+//   Lows:  some symbols take the previous period low and others do not  -> bullish SMT
+// An SMT is confirmed when its period ends. Until then it is drawn dashed and can still disappear.
+// A confirmed SMT is removed once the chart symbol trades through its protected high / low.
+//
+// Cycles (New York time):
+//   3m, 10m, 30m       clock aligned
+//   90m                07:00 + n * 90m (... 02:30, 04:00, 05:30, 07:00, 08:30, 10:00, 11:30 ...)
+//   NY AM/PM           the PM session against the AM session
+//   Sessions           London against Asia, New York against London
+//   Daily ... Yearly   the symbol's own 1D / 1W / 1M / 3M / 12M candles, built from its daily bars
+// Every symbol builds its period highs and lows from its own bars, so a bar missing in one
+// symbol does not lose data of another. A cycle runs only on chart timeframes whose bars
+// fit its periods exactly (the cycle's own timeframe included); the table says so when it cannot run.
+
+// ── Inputs ──
+sym1In    = input.symbol("", "Symbol 2 (empty = auto)")
+sym2In    = input.symbol("", "Symbol 3 (empty = auto)")
+useThird  = input.bool(true, "Compare with a third symbol")
+maxPer    = input.int(3, "SMTs kept per cycle", minval=1, maxval=20)
+showDev   = input.bool(true, "Show forming SMTs (dashed)")
+invMode   = input.string("Wick", "Remove an SMT when its level is broken by", options=["Wick", "Close"])
+showTable = input.bool(true, "Table")
+
+grpCyc = "Cycles"
+en3  = input.bool(true, "3m", group=grpCyc)
+en10 = input.bool(true, "10m", group=grpCyc)
+en30 = input.bool(true, "30m", group=grpCyc)
+en90 = input.bool(true, "90m", group=grpCyc)
+enAP = input.bool(true, "NY AM/PM", group=grpCyc)
+enSe = input.bool(true, "Sessions", group=grpCyc)
+enD  = input.bool(true, "Daily", group=grpCyc)
+enW  = input.bool(true, "Weekly", group=grpCyc)
+enM  = input.bool(true, "Monthly", group=grpCyc)
+enQ  = input.bool(true, "Quarterly", group=grpCyc)
+enY  = input.bool(true, "Yearly", group=grpCyc)
+enSw  = input.bool(true, "Swing highs / lows", group=grpCyc, tooltip="SMT when one symbol takes a recent swing high / low and the other does not, however far back the swing is.")
+swLen = input.int(10, "Swing strength (bars on each side)", minval=2, maxval=50, group=grpCyc)
+
+grpSes  = "Sessions (New York time, HHMM, on :00 or :30)"
+asiaIn  = input.int(1800, "Asia start", minval=0, maxval=2359, group=grpSes)
+lonIn   = input.int(230, "London start", minval=0, maxval=2359, group=grpSes)
+nyIn    = input.int(700, "New York start", minval=0, maxval=2359, group=grpSes)
+splitIn = input.int(1130, "New York AM end / PM start", minval=0, maxval=2359, group=grpSes)
+endIn   = input.int(1600, "New York end", minval=0, maxval=2359, group=grpSes)
+
+grpColor  = "Colors"
+bearColor = input.color(color.red, "Bearish SMT", group=grpColor)
+bullColor = input.color(color.green, "Bullish SMT", group=grpColor)
+textColor = input.color(color.white, "Text", group=grpColor)
+
+// ── Constants ──
+string NY = "America/New_York"
+int N = 11          // cycles: 0 3m, 1 10m, 2 30m, 3 90m, 4 NY AM/PM, 5 Sessions, 6 D, 7 W, 8 M, 9 Q, 10 Y
+int NI = 6          // cycles 0..5 are tracked on the chart timeframe, the rest come from their own candles
+int SLOT = 6        // per period: key (start time), high, low, time of high, time of low, kind
+int NS = 6          // periods kept per cycle: 0 current, 1 previous, ... Extra ones cover a symbol that skips a period
+int CYC = 36        // SLOT * NS
+float HTF_TOL = 14400000.0
+var array<string> NAMES = array.from("3m", "10m", "30m", "90m", "NY AM/PM", "Sessions", "Daily", "Weekly", "Monthly", "Quarterly", "Yearly")
+
+hhmm(int x) =>
+    int(x / 100) * 3600 + x % 100 * 60
+
+int sAsia  = hhmm(asiaIn)
+int sLon   = hhmm(lonIn)
+int sNy    = hhmm(nyIn)
+int sSplit = hhmm(splitIn)
+int sEnd   = hhmm(endIn)
+
+// ── Comparison symbols ──
+string tkr  = syminfo.ticker
+string root = syminfo.root
+bool isFut  = syminfo.type == "futures"
+string suf  = isFut ? str.replace(tkr, root, "", 0) : ""
+// Gold and silver share only the December contract
+string metalSuf = str.endswith(suf, "!") or str.startswith(suf, "Z") ? suf : "1!"
+string pfx  = syminfo.prefix + ":"
+
+bool fNq   = isFut and (root == "NQ" or root == "MNQ")
+bool fEs   = isFut and (root == "ES" or root == "MES")
+bool fYm   = isFut and (root == "YM" or root == "MYM")
+bool fGc   = isFut and (root == "GC" or root == "MGC")
+bool fSi   = isFut and (root == "SI" or root == "SIL")
+bool cNas  = not isFut and str.contains(tkr, "NAS100")
+bool cU100 = not isFut and str.contains(tkr, "US100")
+bool cTec  = not isFut and str.contains(tkr, "USTEC")
+bool cSpx  = not isFut and str.contains(tkr, "SPX500")
+bool cU500 = not isFut and str.contains(tkr, "US500")
+bool cU30  = not isFut and str.contains(tkr, "US30")
+bool cXau  = not isFut and str.contains(tkr, "XAU")
+bool cXag  = not isFut and str.contains(tkr, "XAG")
+// Crypto: BTC, ETH and ADA against each other, at the same exchange and quote currency (BTCUSDT -> ETHUSDT, ADAUSDT)
+bool fBtc  = isFut and (root == "BTC" or root == "MBT")
+bool fEth  = isFut and (root == "ETH" or root == "MET")
+// perpetual swaps (BTCUSDT.P) may not report the "crypto" type
+bool isCry = not isFut and (syminfo.type == "crypto" or str.endswith(tkr, ".P"))
+bool cBtc  = isCry and str.startswith(tkr, "BTC")
+bool cEth  = isCry and str.startswith(tkr, "ETH")
+bool cAda  = isCry and str.startswith(tkr, "ADA")
+
+// Indices and metals first (unchanged from the version that ran live), crypto in its own short chain
+string idx1 = fNq ? "CME_MINI:ES" + suf : fEs ? "CME_MINI:NQ" + suf : fYm ? "CME_MINI:NQ" + suf : fGc ? "COMEX:SI" + metalSuf : fSi ? "COMEX:GC" + metalSuf : cNas ? pfx + str.replace(tkr, "NAS100", "SPX500", 0) : cU100 ? pfx + str.replace(tkr, "US100", "US500", 0) : cTec ? pfx + str.replace(tkr, "USTEC", "US500", 0) : cSpx ? pfx + str.replace(tkr, "SPX500", "NAS100", 0) : cU500 ? pfx + str.replace(tkr, "US500", "US100", 0) : cU30 ? pfx + str.replace(tkr, "US30", "NAS100", 0) : cXau ? pfx + str.replace(tkr, "XAU", "XAG", 0) : cXag ? pfx + str.replace(tkr, "XAG", "XAU", 0) : ""
+string cry1 = fBtc ? "CME:ETH" + suf : fEth ? "CME:BTC" + suf : cBtc ? pfx + str.replace(tkr, "BTC", "ETH", 0) : cEth ? pfx + str.replace(tkr, "ETH", "BTC", 0) : cAda ? pfx + str.replace(tkr, "ADA", "BTC", 0) : ""
+// Vantage names its index CFDs SP500, NAS100 and DJ30 (no SPX500 / US30 there), in their own short chain
+bool isVan = syminfo.prefix == "VANTAGE"
+bool vNas  = not isFut and isVan and str.contains(tkr, "NAS100")
+bool vSp   = not isFut and str.contains(tkr, "SP500")
+bool vDj   = not isFut and str.contains(tkr, "DJ30")
+string van1 = vNas ? pfx + str.replace(tkr, "NAS100", "SP500", 0) : vSp ? pfx + str.replace(tkr, "SP500", "NAS100", 0) : vDj ? pfx + str.replace(tkr, "DJ30", "NAS100", 0) : ""
+string van2 = vNas ? pfx + str.replace(tkr, "NAS100", "DJ30", 0) : vSp ? pfx + str.replace(tkr, "SP500", "DJ30", 0) : vDj ? pfx + str.replace(tkr, "DJ30", "SP500", 0) : ""
+string auto1 = van1 != "" ? van1 : idx1 != "" ? idx1 : cry1
+string idx2 = fNq ? "CBOT_MINI:YM" + suf : fEs ? "CBOT_MINI:YM" + suf : fYm ? "CME_MINI:ES" + suf : cNas ? pfx + str.replace(tkr, "NAS100", "US30", 0) : cU100 ? pfx + str.replace(tkr, "US100", "US30", 0) : cTec ? pfx + str.replace(tkr, "USTEC", "US30", 0) : cSpx ? pfx + str.replace(tkr, "SPX500", "US30", 0) : cU500 ? pfx + str.replace(tkr, "US500", "US30", 0) : cU30 ? pfx + str.replace(tkr, "US30", "SPX500", 0) : ""
+string cry2 = cBtc ? pfx + str.replace(tkr, "BTC", "ADA", 0) : cEth ? pfx + str.replace(tkr, "ETH", "ADA", 0) : cAda ? pfx + str.replace(tkr, "ADA", "ETH", 0) : ""
+string auto2 = van2 != "" ? van2 : idx2 != "" ? idx2 : cry2
+
+string sym1 = sym1In != "" ? sym1In : auto1
+string sym2 = sym2In != "" ? sym2In : auto2
+bool has1   = sym1 != ""
+bool has2   = useThird and sym2 != ""
+string req1 = has1 ? sym1 : syminfo.tickerid
+string req2 = has2 ? sym2 : syminfo.tickerid
+
+shortName(string s) =>
+    str.contains(s, ":") ? str.split(s, ":").get(1) : s
+
+string n1 = shortName(sym1)
+string n2 = shortName(sym2)
+
+// ── Which cycles fit this chart timeframe ──
+int cs    = timeframe.in_seconds()
+bool intr = timeframe.isintraday or timeframe.isseconds
+bool d1   = timeframe.isdaily and timeframe.multiplier == 1
+bool w1   = timeframe.isweekly and timeframe.multiplier == 1
+bool m1   = timeframe.ismonthly and timeframe.multiplier == 1
+bool m3   = timeframe.ismonthly and timeframe.multiplier == 3
+bool m12  = timeframe.ismonthly and timeframe.multiplier == 12
+
+gridOk(int len, int gran) =>
+    intr and cs <= len and gran % cs == 0
+
+bool sesOk = intr and 1800 % cs == 0
+var array<bool> avail  = array.from(gridOk(180, 180), gridOk(600, 600), gridOk(1800, 1800), gridOk(5400, 1800), sesOk, sesOk, intr or d1, intr or d1 or w1, intr or d1 or m1, intr or d1 or m1 or m3, intr or d1 or m1 or m3 or m12)
+var array<bool> wanted = array.from(en3, en10, en30, en90, enAP, enSe, enD, enW, enM, enQ, enY)
+var array<bool> on     = array.new<bool>()
+if on.size() == 0
+    for c = 0 to N - 1
+        on.push(avail.get(c) and wanted.get(c))
+
+// ── Period tracking (runs in the context of each symbol) ──
+inRange(int sec, int a, int b) =>
+    a <= b ? (sec >= a and sec < b) : (sec >= a or sec < b)
+
+gridKey(int sec, int len, int anchor) =>
+    time - (((sec - anchor) % len + len) % len) * 1000
+
+startKey(int sec, int start) =>
+    time - ((sec - start + 86400) % 86400) * 1000
+
+update(array<float> st, int c, float key, int kind) =>
+    if on.get(c) and not na(key)
+        int b = c * CYC
+        float k0 = st.get(b)
+        if na(k0) or k0 != key
+            for i = CYC - 1 to SLOT
+                st.set(b + i, st.get(b + i - SLOT))
+            st.set(b, key)
+            st.set(b + 1, high)
+            st.set(b + 2, low)
+            st.set(b + 3, time)
+            st.set(b + 4, time)
+            st.set(b + 5, kind)
+        else
+            if high > st.get(b + 1)
+                st.set(b + 1, high)
+                st.set(b + 3, time)
+            if low < st.get(b + 2)
+                st.set(b + 2, low)
+                st.set(b + 4, time)
+    true
+
+// Returns its own array without copying; the comparison symbols copy it inside request.security.
+// Without the higher timeframes only cycles 0..5 are kept, followed by the bar's own high and low (for swing SMTs).
+track(bool withHtf) =>
+    var array<float> st = array.new<float>(withHtf ? N * CYC : NI * CYC + 2, na)
+    int sec = hour(time, NY) * 3600 + minute(time, NY) * 60 + second(time, NY)
+    bool inAm   = inRange(sec, sNy, sSplit)
+    bool inPm   = inRange(sec, sSplit, sEnd)
+    bool inAsia = inRange(sec, sAsia, sLon)
+    bool inLon  = inRange(sec, sLon, sNy)
+    bool inNy   = inRange(sec, sNy, sEnd)
+    float kAp   = inAm ? startKey(sec, sNy) : inPm ? startKey(sec, sSplit) : na
+    float kSe   = inAsia ? startKey(sec, sAsia) : inLon ? startKey(sec, sLon) : inNy ? startKey(sec, sNy) : na
+    int kD = time("1D")
+    int kW = time("1W")
+    int kM = time("1M")
+    int kQ = time("3M")
+    int kY = time("12M")
+    update(st, 0, gridKey(sec, 180, 0), 0)
+    update(st, 1, gridKey(sec, 600, 0), 0)
+    update(st, 2, gridKey(sec, 1800, 0), 0)
+    update(st, 3, gridKey(sec, 5400, 3600), 0)
+    update(st, 4, kAp, inAm ? 1 : 2)
+    update(st, 5, kSe, inAsia ? 1 : inLon ? 2 : 3)
+    if withHtf
+        update(st, 6, kD, 0)
+        update(st, 7, kW, 0)
+        update(st, 8, kM, 0)
+        update(st, 9, kQ, 0)
+        update(st, 10, kY, 0)
+    else
+        st.set(NI * CYC, high)
+        st.set(NI * CYC + 1, low)
+    st
+
+// Runs on the symbol's daily bars. Daily, weekly, monthly, quarterly and yearly candles are built from them,
+// the last three of each as key (open time), high, low: 45 values. One daily request per symbol instead of five.
+htfTrack() =>
+    var array<float> h = array.new<float>(45, na)
+    array<float> ks = array.from(float(time), float(time("1W")), float(time("1M")), float(time("3M")), float(time("12M")))
+    for q = 0 to 4
+        int b = q * 9
+        float k = ks.get(q)
+        if not na(k)
+            if na(h.get(b)) or h.get(b) != k
+                for i = 8 to 3
+                    h.set(b + i, h.get(b + i - 3))
+                h.set(b, k)
+                h.set(b + 1, high)
+                h.set(b + 2, low)
+            else
+                if high > h.get(b + 1)
+                    h.set(b + 1, high)
+                if low < h.get(b + 2)
+                    h.set(b + 2, low)
+    h
+
+htfArr(string sym) =>
+    request.security(sym, "1D", array.copy(htfTrack()), lookahead=barmerge.lookahead_on, ignore_invalid_symbol=true)
+
+array<float> trA = track(true)
+array<float> tr1 = request.security(req1, timeframe.period, array.copy(track(false)), ignore_invalid_symbol=true)
+array<float> tr2 = request.security(req2, timeframe.period, array.copy(track(false)), ignore_invalid_symbol=true)
+array<float> htA = htfArr(syminfo.tickerid)
+array<float> ht1 = htfArr(req1)
+array<float> ht2 = htfArr(req2)
+
+
+// ── Evaluation ──
+// f: 0 key, 1 high, 2 low. s: 0 current period, 1 previous, 2 the one before, ...
+val(array<float> tr, array<float> ht, int c, int s, int f) =>
+    float r = na
+    if c < NI
+        if not na(tr)
+            r := tr.get(c * CYC + s * SLOT + f)
+    else if not na(ht)
+        r := ht.get((c - NI) * 9 + s * 3 + f)
+    r
+
+// j: 0 chart symbol, 1 and 2 the comparison symbols
+sval(int j, int c, int s, int f) =>
+    j == 0 ? val(trA, htA, c, s, f) : j == 1 ? val(tr1, ht1, c, s, f) : val(tr2, ht2, c, s, f)
+
+findSlot(int j, int c, float key, float tol) =>
+    int r = -1
+    for s = 0 to (c < NI ? NS - 1 : 2)
+        float k = sval(j, c, s, 0)
+        if r < 0 and not na(k) and math.abs(k - key) <= tol
+            r := s
+    r
+
+// What symbol j did in period K against period Kp: -1 unknown, else 1 if it took the high plus 2 if it took the low
+tookCode(int j, int c, float K, float Kp, float tol) =>
+    int r = -1
+    int sK = findSlot(j, c, K, tol)
+    int sP = findSlot(j, c, Kp, tol)
+    if sP >= 0
+        if sK >= 0
+            float hK = sval(j, c, sK, 1)
+            float hP = sval(j, c, sP, 1)
+            float lK = sval(j, c, sK, 2)
+            float lP = sval(j, c, sP, 2)
+            if not na(hK) and not na(hP) and not na(lK) and not na(lP)
+                r := (hK > hP ? 1 : 0) + (lK < lP ? 2 : 0)
+        else
+            // no bars of this symbol in period K, so it took nothing
+            r := 0
+    r
+
+// Sessions compare only with the session right before them
+comparable(int c, int s, float K, float Kp) =>
+    bool r = true
+    if c == 4 or c == 5
+        float kNow = trA.get(c * CYC + s * SLOT + 5)
+        float kOld = trA.get(c * CYC + (s + 1) * SLOT + 5)
+        r := c == 4 ? (kNow == 2 and kOld == 1 and K - Kp < 43200000) : (kNow - kOld == 1 and K - Kp < 86400000)
+    r
+
+// Period s against period s + 1. Each result: 0 no SMT, 1 against symbol 2, 2 against symbol 3, 3 against both.
+evalSmt(int c, int s) =>
+    int hm = 0
+    int lm = 0
+    float K = sval(0, c, s, 0)
+    float Kp = sval(0, c, s + 1, 0)
+    if not na(K) and not na(Kp) and comparable(c, s, K, Kp)
+        float tol = c < NI ? 0.0 : HTF_TOL
+        float aH = sval(0, c, s, 1)
+        float aHp = sval(0, c, s + 1, 1)
+        float aL = sval(0, c, s, 2)
+        float aLp = sval(0, c, s + 1, 2)
+        if not na(aH) and not na(aHp) and not na(aL) and not na(aLp)
+            bool aHi = aH > aHp
+            bool aLo = aL < aLp
+            for j = 1 to 2
+                if (j == 1 and has1) or (j == 2 and has2)
+                    int code = tookCode(j, c, K, Kp, tol)
+                    if code >= 0
+                        if (code % 2 == 1) != aHi
+                            hm += j
+                        if (code >= 2) != aLo
+                            lm += j
+    [hm, lm]
+
+// Time of the chart symbol's high / low of period s, na when it is outside the loaded bars
+xTime(int c, int s, int sgn) =>
+    float r = na
+    int fT = sgn > 0 ? 3 : 4
+    int fP = sgn > 0 ? 1 : 2
+    if c < NI
+        r := trA.get(c * CYC + s * SLOT + fT)
+    else
+        float K = sval(0, c, s, 0)
+        float P = sval(0, c, s, fP)
+        for q = 0 to NS - 1
+            int b = c * CYC + q * SLOT
+            float kq = trA.get(b)
+            if not na(kq) and not na(K) and math.abs(kq - K) <= HTF_TOL and math.abs(trA.get(b + fP) - P) < syminfo.mintick / 2
+                r := trA.get(b + fT)
+    r
+
+type Smt
+    int cyc
+    int sgn
+    float key
+    int x1
+    float y1
+    int x2
+    float y2
+    float level
+    string txt
+
+cycleName(int c, int s) =>
+    string r = NAMES.get(c)
+    if c == 4
+        r := "NY PM"
+    if c == 5
+        r := trA.get(c * CYC + s * SLOT + 5) == 2 ? "London" : "New York"
+    r
+
+who(int mask) =>
+    mask == 1 ? n1 : mask == 2 ? n2 : n1 + " + " + n2
+
+// sgn 1: bearish, drawn across the highs. sgn -1: bullish, drawn across the lows.
+// For cycles 0..5: the first chart bar at or after each comparison symbol made its period high / low,
+// kept for the current and the previous period and filled in as the bars come, so no loop over history is needed.
+// Index: ((c * 2 + j - 1) * 2 + side) * 2 + slot, side 0 high / 1 low, slot 0 current / 1 previous period.
+// atTx is the comparison symbol's extreme time the record belongs to.
+var array<float> atKey = array.new<float>(NI * 8, na)
+var array<float> atTx  = array.new<float>(NI * 8, na)
+var array<float> atT   = array.new<float>(NI * 8, na)
+var array<float> atY   = array.new<float>(NI * 8, na)
+
+// Direct array reads instead of sval / findSlot: this runs on every bar.
+// A comparison symbol cannot be ahead of the chart, so the chart's current key can only be its current period.
+for c = 0 to NI - 1
+    int cb = c * CYC
+    float Kc = trA.get(cb)
+    if on.get(c) and not na(Kc)
+        for j = 1 to 2
+            array<float> tj = j == 1 ? tr1 : tr2
+            bool same = (j == 1 ? has1 : has2) and not na(tj) and tj.get(cb) == Kc
+            for side = 0 to 1
+                int b = ((c * 2 + j - 1) * 2 + side) * 2
+                float k0 = atKey.get(b)
+                if na(k0) or k0 != Kc
+                    atKey.set(b + 1, k0)
+                    atTx.set(b + 1, atTx.get(b))
+                    atT.set(b + 1, atT.get(b))
+                    atY.set(b + 1, atY.get(b))
+                    atKey.set(b, Kc)
+                    atTx.set(b, na)
+                    atT.set(b, na)
+                    atY.set(b, na)
+                if same
+                    float tx = tj.get(cb + 3 + side)
+                    float t0 = atTx.get(b)
+                    if not na(tx) and (na(t0) or tx != t0)
+                        atTx.set(b, tx)
+                        atT.set(b, time)
+                        atY.set(b, side == 0 ? high : low)
+
+lookupAt(int j, int c, float K, int side, float tx) =>
+    int b = ((c * 2 + j - 1) * 2 + side) * 2
+    float t = na
+    float y = na
+    for q = 0 to 1
+        if atKey.get(b + q) == K and atTx.get(b + q) == tx
+            t := atT.get(b + q)
+            y := atY.get(b + q)
+    [t, y]
+
+makeSmt(int c, int s, int sgn, int mask) =>
+    int fP = sgn > 0 ? 1 : 2
+    float y1 = sval(0, c, s + 1, fP)
+    float y2 = sval(0, c, s, fP)
+    int x2 = int(xTime(c, s, sgn))
+    float ly2 = y2
+    // When the chart symbol is the one that did not take the level, the divergence shows where the other symbols
+    // made their high / low, so the line ends at the chart's bar at that moment
+    bool aTook = sgn > 0 ? y2 > y1 : y2 < y1
+    if c < NI and not aTook
+        float K = sval(0, c, s, 0)
+        float bestTx = na
+        float bestT = na
+        float bestY = na
+        for j = 1 to 2
+            if mask == j or mask == 3
+                int sk = findSlot(j, c, K, 0.0)
+                if sk >= 0
+                    float tj = sval(j, c, sk, sgn > 0 ? 3 : 4)
+                    if not na(tj)
+                        [rt, ry] = lookupAt(j, c, K, sgn > 0 ? 0 : 1, tj)
+                        if not na(rt) and (na(bestTx) or tj > bestTx)
+                            bestTx := tj
+                            bestT := rt
+                            bestY := ry
+        if not na(bestT)
+            x2 := int(bestT)
+            ly2 := bestY
+    Smt.new(c, sgn, sval(0, c, s, 0), int(xTime(c, s + 1, sgn)), y1, x2, ly2, sgn > 0 ? math.max(y1, y2) : math.min(y1, y2), cycleName(c, s) + " SMT " + who(mask))
+
+// ── Confirmed SMTs ──
+var array<Smt> recs = array.new<Smt>()
+var array<float> lastKey = array.new<float>(N, na)
+
+addRec(Smt r) =>
+    recs.push(r)
+    int n = 0
+    for i = recs.size() - 1 to 0
+        Smt q = recs.get(i)
+        if q.cyc == r.cyc
+            n += 1
+            if n > maxPer
+                recs.remove(i)
+    alert(r.txt + (r.sgn > 0 ? " (bearish)" : " (bullish)"), alert.freq_once_per_bar_close)
+
+// True when period 1 of cycle c has ended but is not recorded yet
+pending(int c) =>
+    float K1 = sval(0, c, 1, 0)
+    not na(K1) and (na(lastKey.get(c)) or K1 != lastKey.get(c))
+
+if barstate.isconfirmed
+    for c = 0 to N - 1
+        if on.get(c) and pending(c)
+            lastKey.set(c, sval(0, c, 1, 0))
+            if c >= NI and invMode == "Wick" and recs.size() > 0
+                // the candle that just ended may have broken older levels before the first loaded bar
+                float endH = sval(0, c, 1, 1)
+                float endL = sval(0, c, 1, 2)
+                for i = recs.size() - 1 to 0
+                    Smt q = recs.get(i)
+                    if q.cyc == c and ((q.sgn > 0 and endH > q.level) or (q.sgn < 0 and endL < q.level))
+                        recs.remove(i)
+            [hm, lm] = evalSmt(c, 1)
+            if hm > 0
+                addRec(makeSmt(c, 1, 1, hm))
+            if lm > 0
+                addRec(makeSmt(c, 1, -1, lm))
+    float upP = invMode == "Wick" ? high : close
+    float dnP = invMode == "Wick" ? low : close
+    if recs.size() > 0
+        for i = recs.size() - 1 to 0
+            Smt r = recs.get(i)
+            if (r.sgn > 0 and upP > r.level) or (r.sgn < 0 and dnP < r.level)
+                recs.remove(i)
+
+// ── Swing SMT ──
+// Swing highs / lows of the chart symbol (swLen bars on each side). For each comparison symbol the matching level is
+// its own highest high / lowest low over the same bars. An SMT exists while one symbol has traded beyond its level
+// and another has not. Every bar only stores new swings; the comparison runs once, on the last bar, in a single pass
+// back over the last SW_LB bars, so it adds almost nothing to the calculation time.
+int SW_LB  = 1500   // bars looked back for swings
+int SW_MAX = 120    // swings stored, both sides together
+int XH = NI * CYC
+float c1H = has1 and not na(tr1) ? tr1.get(XH) : na
+float c1L = has1 and not na(tr1) ? tr1.get(XH + 1) : na
+float c2H = has2 and not na(tr2) ? tr2.get(XH) : na
+float c2L = has2 and not na(tr2) ? tr2.get(XH + 1) : na
+max_bars_back(c1H, 1600)
+max_bars_back(c1L, 1600)
+max_bars_back(c2H, 1600)
+max_bars_back(c2L, 1600)
+max_bars_back(high, 1600)
+max_bars_back(low, 1600)
+max_bars_back(time, 1600)
+float pvH = ta.pivothigh(high, swLen, swLen)
+float pvL = ta.pivotlow(low, swLen, swLen)
+// per swing: time of the swing bar, bar it was confirmed on, side (1 high, -1 low), level of the chart and of each comparison symbol
+var array<int>   spT = array.new<int>()
+var array<int>   spB = array.new<int>()
+var array<int>   spS = array.new<int>()
+var array<float> spA = array.new<float>()
+var array<float> sp1 = array.new<float>()
+var array<float> sp2 = array.new<float>()
+var int swSigB = 0
+var int swSigL = 0
+
+if enSw and (not na(pvH) or not na(pvL))
+    float m1H = na
+    float m1L = na
+    float m2H = na
+    float m2L = na
+    for k = 0 to 2 * swLen
+        float h1 = c1H[k]
+        float l1 = c1L[k]
+        float h2 = c2H[k]
+        float l2 = c2L[k]
+        m1H := na(h1) ? m1H : na(m1H) ? h1 : math.max(m1H, h1)
+        m1L := na(l1) ? m1L : na(m1L) ? l1 : math.min(m1L, l1)
+        m2H := na(h2) ? m2H : na(m2H) ? h2 : math.max(m2H, h2)
+        m2L := na(l2) ? m2L : na(m2L) ? l2 : math.min(m2L, l2)
+    if not na(pvH)
+        spT.push(time[swLen])
+        spB.push(bar_index)
+        spS.push(1)
+        spA.push(pvH)
+        sp1.push(m1H)
+        sp2.push(m2H)
+    if not na(pvL)
+        spT.push(time[swLen])
+        spB.push(bar_index)
+        spS.push(-1)
+        spA.push(pvL)
+        sp1.push(m1L)
+        sp2.push(m2L)
+    while spT.size() > SW_MAX
+        spT.shift()
+        spB.shift()
+        spS.shift()
+        spA.shift()
+        sp1.shift()
+        sp2.shift()
+
+// ── Drawing ──
+var array<line>  drawnLines  = array.new<line>()
+var array<label> drawnLabels = array.new<label>()
+var table smtTable = table.new(position.top_right, 3, N + 2)
+
+// A higher timeframe SMT whose level was broken before the first loaded bar
+stillValid(Smt r) =>
+    bool ok = true
+    if r.cyc >= NI and invMode == "Wick" and r.key == sval(0, r.cyc, 1, 0)
+        ok := not ((r.sgn > 0 and sval(0, r.cyc, 0, 1) > r.level) or (r.sgn < 0 and sval(0, r.cyc, 0, 2) < r.level))
+    ok
+
+drawSmt(Smt r, bool forming) =>
+    if not na(r.x1) and not na(r.x2)
+        color col = r.sgn > 0 ? bearColor : bullColor
+        drawnLines.push(line.new(r.x1, r.y1, r.x2, r.y2, xloc=xloc.bar_time, color=col, style=forming ? line.style_dashed : line.style_solid))
+        drawnLabels.push(label.new(r.x1 + int((r.x2 - r.x1) / 2), (r.y1 + r.y2) / 2, r.txt + (forming ? " ?" : ""), xloc=xloc.bar_time, color=color(na), style=label.style_none, textcolor=textColor, size=size.small))
+
+if barstate.islast
+    for l in drawnLines
+        l.delete()
+    for lb in drawnLabels
+        lb.delete()
+    drawnLines.clear()
+    drawnLabels.clear()
+
+    // Per cycle: confirmed and forming SMTs on each side
+    array<string> bearTxt = array.new<string>(N, "")
+    array<string> bullTxt = array.new<string>(N, "")
+    for r in recs
+        if on.get(r.cyc) and stillValid(r)
+            drawSmt(r, false)
+            if r.sgn > 0
+                bearTxt.set(r.cyc, "↓")
+            else
+                bullTxt.set(r.cyc, "↑")
+    for c = 0 to N - 1
+        if on.get(c)
+            if pending(c)
+                [hp, lp] = evalSmt(c, 1)
+                if hp > 0
+                    drawSmt(makeSmt(c, 1, 1, hp), false)
+                    bearTxt.set(c, "↓")
+                if lp > 0
+                    drawSmt(makeSmt(c, 1, -1, lp), false)
+                    bullTxt.set(c, "↑")
+            if showDev
+                [hd, ld] = evalSmt(c, 0)
+                if hd > 0
+                    drawSmt(makeSmt(c, 0, 1, hd), true)
+                    bearTxt.set(c, bearTxt.get(c) + "(↓)")
+                if ld > 0
+                    drawSmt(makeSmt(c, 0, -1, ld), true)
+                    bullTxt.set(c, bullTxt.get(c) + "(↑)")
+
+    // Swing SMTs. One pass back from the last bar keeps, for every symbol, the highest high and lowest low of the bars
+    // after the swing (and when it was made). When the pass reaches the bar a swing was confirmed on, that swing is
+    // judged. The newest ones are drawn, at most "SMTs kept per cycle" per side.
+    string swBear = ""
+    string swBull = ""
+    if enSw and spT.size() > 0
+        int nB = 0
+        int nL = 0
+        int newB = 0
+        int newL = 0
+        int p = spT.size() - 1
+        float sHA = na
+        int sHAt = na
+        float sLA = na
+        int sLAt = na
+        float sH1 = na
+        int sH1t = na
+        float sH1y = na
+        float sL1 = na
+        int sL1t = na
+        float sL1y = na
+        float sH2 = na
+        int sH2t = na
+        float sH2y = na
+        float sL2 = na
+        int sL2t = na
+        float sL2y = na
+        int lb = math.min(bar_index, SW_LB)
+        for k = 0 to lb
+            while p >= 0 and bar_index - spB.get(p) <= k
+                bool up = spS.get(p) > 0
+                float lA = spA.get(p)
+                float l1 = sp1.get(p)
+                float l2 = sp2.get(p)
+                bool tA = up ? (not na(sHA) and sHA > lA) : (not na(sLA) and sLA < lA)
+                bool t1 = up ? (not na(sH1) and sH1 > l1) : (not na(sL1) and sL1 < l1)
+                bool t2 = up ? (not na(sH2) and sH2 > l2) : (not na(sL2) and sL2 < l2)
+                int m = (not na(l1) and t1 != tA ? 1 : 0) + (not na(l2) and t2 != tA ? 2 : 0)
+                if m > 0 and (up ? nB : nL) < maxPer
+                    int x2 = na
+                    float y2 = na
+                    if tA
+                        // the chart symbol took its level and the others did not: up to its new high / low
+                        x2 := up ? sHAt : sLAt
+                        y2 := up ? sHA : sLA
+                    else
+                        // the others took their level: up to the chart bar where the later of them made its high / low
+                        int x1c = (m == 1 or m == 3) ? (up ? sH1t : sL1t) : na
+                        int x2c = (m == 2 or m == 3) ? (up ? sH2t : sL2t) : na
+                        if not na(x1c) and (na(x2c) or x1c >= x2c)
+                            x2 := x1c
+                            y2 := up ? sH1y : sL1y
+                        else if not na(x2c)
+                            x2 := x2c
+                            y2 := up ? sH2y : sL2y
+                    drawSmt(Smt.new(-1, up ? 1 : -1, na, spT.get(p), lA, x2, y2, na, "Swing SMT " + who(m)), false)
+                    if up
+                        nB += 1
+                        swBear := "↓"
+                        newB := newB == 0 ? spT.get(p) : newB
+                    else
+                        nL += 1
+                        swBull := "↑"
+                        newL := newL == 0 ? spT.get(p) : newL
+                p -= 1
+            if p < 0
+                break
+            float hk = high[k]
+            float lk = low[k]
+            int tk = time[k]
+            if na(sHA) or hk > sHA
+                sHA := hk
+                sHAt := tk
+            if na(sLA) or lk < sLA
+                sLA := lk
+                sLAt := tk
+            float h1 = c1H[k]
+            float lo1 = c1L[k]
+            float h2 = c2H[k]
+            float lo2 = c2L[k]
+            if not na(h1) and (na(sH1) or h1 > sH1)
+                sH1 := h1
+                sH1t := tk
+                sH1y := hk
+            if not na(lo1) and (na(sL1) or lo1 < sL1)
+                sL1 := lo1
+                sL1t := tk
+                sL1y := lk
+            if not na(h2) and (na(sH2) or h2 > sH2)
+                sH2 := h2
+                sH2t := tk
+                sH2y := hk
+            if not na(lo2) and (na(sL2) or lo2 < sL2)
+                sL2 := lo2
+                sL2t := tk
+                sL2y := lk
+        // alert when a new swing SMT appears (alerts run on live bars, where this block runs on every update)
+        if newB != 0 and newB != swSigB
+            alert("Swing SMT (bearish)", alert.freq_once_per_bar_close)
+        if newL != 0 and newL != swSigL
+            alert("Swing SMT (bullish)", alert.freq_once_per_bar_close)
+        swSigB := newB
+        swSigL := newL
+
+    if showTable
+        table.clear(smtTable, 0, 0, 2, N + 1)
+        string vs = not has1 and not has2 ? "no comparison symbol" : (has1 ? n1 + (na(tr1) ? " (no data)" : "") : "") + (has1 and has2 ? ", " : "") + (has2 ? n2 + (na(tr2) ? " (no data)" : "") : "")
+        table.cell(smtTable, 0, 0, "SMT vs", text_color=textColor, text_size=size.small, text_halign=text.align_left)
+        table.cell(smtTable, 1, 0, vs, text_color=textColor, text_size=size.small)
+        table.merge_cells(smtTable, 1, 0, 2, 0)
+        int row = 1
+        for c = 0 to N - 1
+            if wanted.get(c)
+                table.cell(smtTable, 0, row, NAMES.get(c), text_color=avail.get(c) ? textColor : color.gray, text_size=size.small, text_halign=text.align_left)
+                if avail.get(c)
+                    table.cell(smtTable, 1, row, bearTxt.get(c) == "" ? "·" : bearTxt.get(c), text_color=bearTxt.get(c) == "" ? color.gray : bearColor, text_size=size.small)
+                    table.cell(smtTable, 2, row, bullTxt.get(c) == "" ? "·" : bullTxt.get(c), text_color=bullTxt.get(c) == "" ? color.gray : bullColor, text_size=size.small)
+                else
+                    table.cell(smtTable, 1, row, "not on this timeframe", text_color=color.gray, text_size=size.small)
+                    table.merge_cells(smtTable, 1, row, 2, row)
+                row += 1
+        if enSw
+            table.cell(smtTable, 0, row, "Swing", text_color=textColor, text_size=size.small, text_halign=text.align_left)
+            table.cell(smtTable, 1, row, swBear == "" ? "·" : swBear, text_color=swBear == "" ? color.gray : bearColor, text_size=size.small)
+            table.cell(smtTable, 2, row, swBull == "" ? "·" : swBull, text_color=swBull == "" ? color.gray : bullColor, text_size=size.small)

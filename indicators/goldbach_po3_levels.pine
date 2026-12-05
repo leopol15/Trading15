@@ -1,0 +1,139 @@
+//@version=6
+indicator("Goldbach PO3 Levels", shorttitle="GB PO3", overlay=true, max_lines_count=500, max_labels_count=500)
+
+// Range = multiple of PO3 (3^n). Inside each range, with P = PO3:
+//   RL / RH    range low / high
+//   EQ         RL + P/2
+//   FCL / FCH  RL + P/3, RL + 2P/3 (Step 3)
+//   Zones      P/9 either side of RL and RH (same as the blue zones of PO3 * 3)
+//   CSD 1 / 2  P/27 either side of FCL / FCH
+// Levels come from the chart's own price by default. With another reference symbol
+// they are shifted onto the chart by the price difference between the two.
+
+// ── Inputs ──
+po3        = input.int(243, "PO3 ниво", options=[3, 9, 27, 81, 243, 729, 2187, 6561, 19683, 59049])
+rangesAway = input.int(1, "Съседни диапазони (горе/долу)", minval=0, maxval=5)
+holdRange  = input.bool(true, "Задръж активния диапазон до затваряне на P/9 извън него", tooltip="Изключено: активен е диапазонът, в който е текущата цена.")
+refMode    = input.string("Символа на графиката", "Нивата се смятат по", options=["Символа на графиката", "Фючърс (авто)", "Ръчно избран символ"], tooltip="Символа на графиката: кратни на PO3 по цената на самата графика, както при dmn. Фючърс (авто): на NAS100, US500, US30, XAUUSD, XAGUSD и подобни - нивата на съответния фючърс, пренесени на графиката.")
+manualRef  = input.symbol("CME_MINI:NQ1!", "Ръчно избран символ")
+
+grpShow    = "Показване"
+showEq     = input.bool(true, "EQ", group=grpShow)
+showStep   = input.bool(true, "FCL / FCH (Step 3)", group=grpShow)
+showCsd12  = input.bool(true, "CSD 1 / CSD 2", group=grpShow)
+showBands  = input.bool(true, "Червена и зелена зона", group=grpShow)
+showBlue   = input.bool(true, "Сини зони (CSD 1 и CSD 2)", group=grpShow)
+showLabels = input.bool(true, "Етикети", group=grpShow)
+labelShift = input.int(15, "Отместване на етикетите (барове)", minval=0, maxval=200, group=grpShow)
+
+grpColor   = "Цветове"
+rlColor    = input.color(color.red, "RL", group=grpColor)
+rhColor    = input.color(color.green, "RH", group=grpColor)
+eqColor    = input.color(color.orange, "EQ", group=grpColor)
+stepColor  = input.color(color.blue, "FCL / FCH", group=grpColor)
+csd12Color = input.color(#42A5F5, "CSD 1 / CSD 2", group=grpColor)
+bandTransp = input.int(85, "Прозрачност на зоните", minval=0, maxval=100, group=grpColor)
+lineTransp = input.int(60, "Прозрачност на линиите", minval=0, maxval=100, group=grpColor)
+
+// ── Reference symbol ──
+string tk = str.upper(syminfo.ticker)
+bool isNq = str.contains(tk, "NAS100") or str.contains(tk, "US100") or str.contains(tk, "USTEC") or str.contains(tk, "NDX") or str.contains(tk, "NSXUSD")
+bool isEs = str.contains(tk, "SPX") or str.contains(tk, "US500")
+bool isYm = str.contains(tk, "US30") or str.contains(tk, "DJI") or str.contains(tk, "DJ30") or str.contains(tk, "WS30")
+bool isGc = str.contains(tk, "XAUUSD") or str.contains(tk, "GOLD")
+bool isSi = str.contains(tk, "XAGUSD") or str.contains(tk, "SILVER")
+
+string autoRef = syminfo.type == "futures" ? syminfo.tickerid : isNq ? "CME_MINI:NQ1!" : isEs ? "CME_MINI:ES1!" : isYm ? "CBOT_MINI:YM1!" : isGc ? "COMEX:GC1!" : isSi ? "COMEX:SI1!" : syminfo.tickerid
+string refSym = refMode == "Фючърс (авто)" ? autoRef : refMode == "Ръчно избран символ" ? manualRef : syminfo.tickerid
+bool isShifted = refSym != syminfo.tickerid
+
+float refClose = request.security(refSym, timeframe.period, close, ignore_invalid_symbol=true)
+float refPrice = na(refClose) ? close : refClose
+
+// Chart price minus reference price, refreshed on every closed bar
+var float offset = 0
+if isShifted and barstate.isconfirmed and not na(refClose)
+    offset := close - refClose
+
+// ── Active range ──
+float p   = po3
+float csd = p / 9
+
+var float activeLow = na
+if na(activeLow) or not holdRange or refPrice > activeLow + p + csd or refPrice < activeLow - csd
+    activeLow := math.floor(refPrice / p) * p
+
+// ── Drawing ──
+var array<line>  drawnLines  = array.new<line>()
+var array<label> drawnLabels = array.new<label>()
+
+newLine(float price, color c) =>
+    line l = line.new(bar_index - 1, price + offset, bar_index, price + offset, extend=extend.both, color=c)
+    drawnLines.push(l)
+    l
+
+drawLevel(float price, color col, string name, string extra = "", bool hideLine = false) =>
+    if price >= 0
+        newLine(price, hideLine ? color(na) : color.new(col, lineTransp))
+        if showLabels
+            string shiftTxt = isShifted ? " | S: " + str.tostring(price + offset, "0.00") : ""
+            string txt = name + ": " + str.tostring(price, "0.00") + shiftTxt + extra
+            drawnLabels.push(label.new(bar_index + labelShift, price + offset, txt, color=color(na), style=label.style_label_left, textcolor=col, size=size.small, textalign=text.align_left))
+
+// Fill between two invisible edges
+fillZone(float lo, float hi, color col) =>
+    linefill.new(newLine(lo, color(na)), newLine(hi, color(na)), color.new(col, bandTransp))
+
+// Fill plus lines at the bottom, middle and top, all in the zone's color
+drawZone(float lo, float hi, color col) =>
+    fillZone(lo, hi, col)
+    color lineCol = color.new(col, lineTransp)
+    newLine(lo, lineCol)
+    newLine((lo + hi) / 2, lineCol)
+    newLine(hi, lineCol)
+
+drawInner(float lo) =>
+    if showBlue and lo >= 0
+        fillZone(lo + p / 3 - p / 27, lo + p / 3 + p / 27, csd12Color)
+        fillZone(lo + p * 2 / 3 - p / 27, lo + p * 2 / 3 + p / 27, csd12Color)
+    if showEq
+        drawLevel(lo + p / 2, eqColor, "EQ")
+    if showStep
+        drawLevel(lo + p / 3, stepColor, "FCL", "\nStep 3: " + str.tostring(p / 3, "0.##"))
+        drawLevel(lo + p * 2 / 3, stepColor, "FCH")
+    if showCsd12
+        drawLevel(lo + p / 3 - p / 27, csd12Color, "CSD 1")
+        drawLevel(lo + p / 3 + p / 27, csd12Color, "CSD 1")
+        drawLevel(lo + p * 2 / 3 - p / 27, csd12Color, "CSD 2")
+        drawLevel(lo + p * 2 / 3 + p / 27, csd12Color, "CSD 2")
+
+if barstate.islast
+    for l in drawnLines
+        l.delete()
+    for lb in drawnLabels
+        lb.delete()
+    drawnLines.clear()
+    drawnLabels.clear()
+
+    float activeHigh = activeLow + p
+
+    // Range edges
+    drawLevel(activeLow, rlColor, "RL", "\nPO3: " + str.tostring(po3), showBands)
+    drawLevel(activeHigh, rhColor, "RH", "", showBands)
+    if rangesAway > 0
+        for i = 1 to rangesAway
+            drawLevel(activeLow - i * p, rlColor, "RL", "", showBands)
+            drawLevel(activeHigh + i * p, rhColor, "RH", "", showBands)
+
+    // Red and green zones
+    if showBands
+        for i = 0 to rangesAway
+            float zoneLow = activeLow - i * p
+            float zoneHigh = activeHigh + i * p
+            if zoneLow > 0
+                drawZone(zoneLow - csd, zoneLow + csd, rlColor)
+            drawZone(zoneHigh - csd, zoneHigh + csd, rhColor)
+
+    // Inner levels of every range
+    for i = -rangesAway to rangesAway
+        drawInner(activeLow + i * p)
