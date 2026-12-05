@@ -32,7 +32,9 @@ grpTrade = "Trade"
 rr       = input.float(2.0, "Target (R)", minval=0.5, step=0.5, group=grpTrade)
 maxHold  = input.int(30, "Time exit (bars)", minval=1, group=grpTrade)
 minStopT = input.int(4, "Minimum stop (ticks)", minval=0, group=grpTrade)
-sessMode = input.string("Auto", "Session", options=["Auto", "NY cash 09:30-16:00", "08:00-22:00 Bulgaria", "London + NY 02:00-11:00", "24h"], group=grpTrade, tooltip="Auto: indices NY cash session, everything else 24h (no 17:00-18:00 NY break for metals). 08:00-22:00 Bulgaria: entries and exits only Mon-Fri 08:00-22:00 Europe/Sofia, everything closed by 22:00 the same day.")
+sessMode = input.string("Auto", "Session", options=["Auto", "NY cash 09:30-16:00", "Bulgaria (hours below)", "London + NY 02:00-11:00", "24h"], group=grpTrade, tooltip="Auto: indices NY cash session, everything else 24h (no 17:00-18:00 NY break for metals). Bulgaria: entries and exits only Mon-Fri between the hours below (Europe/Sofia), everything closed at the end hour the same day.")
+bgFrom   = input.int(12, "Bulgaria: from (hour)", minval=0, maxval=23, group=grpTrade, tooltip="NQ test: 12-22 was better than 08-22 (08-12 is flat/negative)")
+bgTo     = input.int(22, "Bulgaria: to (hour, flat by then)", minval=1, maxval=24, group=grpTrade)
 allowL   = input.bool(true, "Longs", group=grpTrade)
 allowS   = input.bool(true, "Shorts", group=grpTrade)
 
@@ -142,8 +144,8 @@ bool weekday = dow != dayofweek.saturday and dow != dayofweek.sunday
 int bgMin = hour(time_close, "Europe/Sofia") * 60 + minute(time_close, "Europe/Sofia")
 int bgDow = dayofweek(time_close, "Europe/Sofia")
 bool bgWeekday = bgDow != dayofweek.saturday and bgDow != dayofweek.sunday
-bool inSess = sess == "NY cash 09:30-16:00" ? (weekday and nyMin >= 570 and nyMin < 945) : sess == "08:00-22:00 Bulgaria" ? (bgWeekday and bgMin >= 480 and bgMin < 1320) : sess == "London + NY 02:00-11:00" ? (weekday and nyMin >= 120 and nyMin < 660) : not ((aGc or aSi) and nyMin >= 1020 and nyMin < 1080)
-bool flatNow = (sess == "NY cash 09:30-16:00" and (nyMin >= 955 or nyMin < 570)) or (sess == "08:00-22:00 Bulgaria" and (bgMin >= 1320 or bgMin < 480 or not bgWeekday))
+bool inSess = sess == "NY cash 09:30-16:00" ? (weekday and nyMin >= 570 and nyMin < 945) : sess == "Bulgaria (hours below)" ? (bgWeekday and bgMin >= bgFrom * 60 and bgMin < bgTo * 60) : sess == "London + NY 02:00-11:00" ? (weekday and nyMin >= 120 and nyMin < 660) : not ((aGc or aSi) and nyMin >= 1020 and nyMin < 1080)
+bool flatNow = (sess == "NY cash 09:30-16:00" and (nyMin >= 955 or nyMin < 570)) or (sess == "Bulgaria (hours below)" and (bgMin >= bgTo * 60 or bgMin < bgFrom * 60 or not bgWeekday))
 
 // ── Signals ──
 var float usedS = na

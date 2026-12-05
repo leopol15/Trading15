@@ -52,10 +52,11 @@ def ema(x, n):
 class Market:
     """Chart-timeframe bars of both symbols on one index, plus the 1m bars for exits."""
 
-    def __init__(self, name, tf, sess=None):
+    def __init__(self, name, tf, sess=None, bg_start=480, bg_end=1320):
         sym, ref, sc, scr, cost, sess0 = ASSETS[name]
         sess = sess or sess0
         self.name, self.tf, self.sess = name, tf, sess
+        self.bg_start, self.bg_end = bg_start, bg_end
         a1 = load(sym, sc)
         b1 = load(ref, scr)
         self.m1 = a1
@@ -80,8 +81,8 @@ class Market:
 
     def tradable(self):
         hm, dow = self.hm, self.dow
-        if self.sess == "bg":  # entries 08:00-22:00 Bulgarian time, Mon-Fri
-            return (self.bg_dow < 5) & (self.bg_entry >= 480) & (self.bg_entry < 1320)
+        if self.sess == "bg":  # entries bg_start-bg_end Bulgarian time (default 08:00-22:00), Mon-Fri
+            return (self.bg_dow < 5) & (self.bg_entry >= self.bg_start) & (self.bg_entry < self.bg_end)
         if self.sess == "rth":  # NY cash session, entries until 15:45
             return (dow < 5) & (hm >= 570) & (hm < 945)
         if self.sess == "fx":  # no weekend, no 17:00-18:00 NY break
@@ -213,8 +214,8 @@ def run(m, P, cycle, ema_fs, rr, kinds="edge,step,eq", confirmed=False, use_smt=
         tp = entry + side * rr * risk
         j0 = np.searchsorted(m.m1t, t_in)
         span = min(hold * tf, max_span)
-        if m.sess == "bg":  # flat by 22:00 Bulgarian time, same day
-            span = min(span, 1320 - int(m.bg_entry[i]))
+        if m.sess == "bg":  # flat by bg_end Bulgarian time, same day
+            span = min(span, m.bg_end - int(m.bg_entry[i]))
         if m.sess == "rth":  # flat by 16:00 NY
             span = min(span, 960 - int(m.hm[i + 1]))
         j1 = min(j0 + span, len(m.m1t))
