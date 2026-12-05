@@ -52,8 +52,9 @@ def ema(x, n):
 class Market:
     """Chart-timeframe bars of both symbols on one index, plus the 1m bars for exits."""
 
-    def __init__(self, name, tf):
-        sym, ref, sc, scr, cost, sess = ASSETS[name]
+    def __init__(self, name, tf, sess=None):
+        sym, ref, sc, scr, cost, sess0 = ASSETS[name]
+        sess = sess or sess0
         self.name, self.tf, self.sess = name, tf, sess
         a1 = load(sym, sc)
         b1 = load(ref, scr)
@@ -67,6 +68,10 @@ class Market:
         self.nymin = ((ny.tz_localize(None) - pd.Timestamp("1970-01-01")) // pd.Timedelta("1min")).to_numpy()
         self.hm = (ny.hour * 60 + ny.minute).to_numpy()
         self.dow = ny.dayofweek.to_numpy()
+        # Bulgarian time of each bar's close (= entry time of a signal on that bar)
+        bg = (idx + pd.Timedelta(minutes=tf)).tz_convert("Europe/Sofia")
+        self.bg_entry = (bg.hour * 60 + bg.minute).to_numpy()
+        self.bg_dow = bg.dayofweek.to_numpy()
         self.cost_abs = cost if cost >= 0.01 else None
         self.cost_frac = cost if cost < 0.01 else None
         self.m1t = minutes(a1.index)
@@ -75,6 +80,8 @@ class Market:
 
     def tradable(self):
         hm, dow = self.hm, self.dow
+        if self.sess == "bg":  # entries 08:00-22:00 Bulgarian time, Mon-Fri
+            return (self.bg_dow < 5) & (self.bg_entry >= 480) & (self.bg_entry < 1320)
         if self.sess == "rth":  # NY cash session, entries until 15:45
             return (dow < 5) & (hm >= 570) & (hm < 945)
         if self.sess == "fx":  # no weekend, no 17:00-18:00 NY break
@@ -149,7 +156,7 @@ def level_hit(x, P, kinds):
 
 
 def run(m, P, cycle, ema_fs, rr, kinds="edge,step,eq", confirmed=False, use_smt=True, use_lvl=True,
-        use_ema=True, hold=30, rej=True, start=None, end=None, cost_mult=1.0):
+        use_ema=True, hold=30, rej=True, start=None, end=None, cost_mult=1.0, max_span=240):
     a = m.a
     o, h, l, c = (a[k].to_numpy() for k in "ohlc")
     bear, bull, run_h, run_l, last, key = m.smt(cycle)
@@ -205,7 +212,9 @@ def run(m, P, cycle, ema_fs, rr, kinds="edge,step,eq", confirmed=False, use_smt=
             continue
         tp = entry + side * rr * risk
         j0 = np.searchsorted(m.m1t, t_in)
-        span = min(hold * tf, 240)
+        span = min(hold * tf, max_span)
+        if m.sess == "bg":  # flat by 22:00 Bulgarian time, same day
+            span = min(span, 1320 - int(m.bg_entry[i]))
         if m.sess == "rth":  # flat by 16:00 NY
             span = min(span, 960 - int(m.hm[i + 1]))
         j1 = min(j0 + span, len(m.m1t))
